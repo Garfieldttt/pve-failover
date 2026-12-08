@@ -79,6 +79,17 @@
       ansible.builtin.meta: end_host
       when: failover_ping.unreachable | default(false)
 
+    # The host takes itself for cut off (failover check, fencing): treat it as down,
+    # otherwise the playbook would start the VMs it just stopped
+    - name: Does the host take itself for cut off
+      ansible.builtin.stat:
+        path: /run/pve-failover-isolated
+      register: failover_isolated
+
+    - name: Stop here if cut off
+      ansible.builtin.meta: end_host
+      when: failover_isolated.stat.exists
+
     # One line per tagged VM: "<vmid> <name> <status> <want>", e.g. "301 mail running on"
     # (want: see failover_want_sh above). VM without name: "vm<vmid>".
     - name: Find tagged VMs
@@ -189,9 +200,9 @@
       ignore_unreachable: true
       register: failover_ping
 
-    - name: Stop here if unreachable
+    - name: Stop here if unreachable or cut off
       ansible.builtin.meta: end_host
-      when: failover_ping.unreachable | default(false)
+      when: failover_ping.unreachable | default(false) or hostvars[inventory_hostname].failover_keys.results is not defined
 
     # --- State: which VMs, where do they run ------------------------------
 
