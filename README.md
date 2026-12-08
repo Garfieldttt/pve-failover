@@ -1,8 +1,8 @@
 # pve-failover
 
-Replication and automatic failover for Proxmox VE VMs between two standalone hosts. No cluster, no QDevice, nothing from the hoster.
+Replication and automatic failover for Proxmox VE VMs between two standalone hosts. No cluster, no QDevice, nothing from the hoster. Just one Ansible playbook.
 
-I have two Proxmox hosts at Hetzner in different datacenters, 33 ms apart. That's too much for a real cluster (corosync wants low latency), so no pvesr and no HA manager. pve-zsync can replicate without a cluster, but if a host dies you start the copies by hand. I wanted it to work like Proxmox HA does, so I built it into one Ansible playbook.
+I have two Proxmox hosts at Hetzner in different datacenters, 33 ms apart. That's too much for a real cluster (corosync wants low latency), so no pvesr and no HA manager. pve-zsync can replicate without a cluster, but if a host dies you start the copies by hand. I wanted it to work like Proxmox HA does, so I built it.
 
 You put the tag `failover-replicate` on a VM and that's it.
 
@@ -39,39 +39,98 @@ I read the docs and the pvesr source on the host and tried to behave the same:
 
 ## Requirements
 
-- Two Proxmox VE hosts with ZFS. VMs with disks on something else are skipped with a warning.
+- Two Proxmox VE hosts with ZFS, not in a cluster
+- Only VMs. LXC containers are not supported.
+- VM disks on ZFS. VMs with disks on something else (e.g. `local` qcow2) are skipped with a warning. Move the disk to ZFS first (Disk Action > Move Storage).
 - Same bridge names on both hosts, and the VM networks must work on both sides. Otherwise the VM starts on the other host but nobody can reach it. In my case a Hetzner vSwitch plus OPNsense CARP.
 - VM IDs unique over both hosts
-- Root SSH and ping between the hosts, ping to 1.1.1.1 / 9.9.9.9 / 8.8.8.8
-- Ansible on some box that can reach both hosts as root. I use Semaphore.
+- Root SSH and ping between the hosts, ping to 1.1.1.1 / 9.9.9.9 / 8.8.8.8. If the Proxmox firewall is on, allow SSH and ICMP between the hosts.
+- Some box with Ansible that reaches both hosts as root via SSH key. Tested with ansible-core 2.19, only builtin modules.
 
 ## Setup
 
-With plain Ansible, every 5 minutes from cron on your Ansible box:
-
-```
-*/5 * * * * ansible-playbook -i inventory.ini pve-failover.yml -e failover_nodes=pve1:pve2
-```
+1. Inventory, see `inventory.example.ini`. The names you use there are the names for `failover_nodes`.
+2. First run by hand and watch it:
+   ```
+   ansible-playbook -i inventory.ini pve-failover.yml -e failover_nodes=pve1:pve2
+   ```
+3. Every 5 minutes from cron on your Ansible box:
+   ```
+   */5 * * * * cd /path/to/pve-failover && ansible-playbook -i inventory.ini pve-failover.yml -e failover_nodes=pve1:pve2 >> /var/log/pve-failover.log 2>&1
+   ```
+   Any scheduler works (AWX, Semaphore, ...), it just has to run every 5 minutes.
+4. Tag your VMs with `failover-replicate`.
 
 `failover_nodes` has to be an extra var (`-e`), it's used for `hosts:`.
 
-With Semaphore:
+The first sync of a VM copies the whole disk, so check the free space on the other host and give it some time. After that only the changes go over.
 
-1. Both hosts in the inventory
-2. Variable group with `failover_nodes: "pve1:pve2"`
-3. Template on `pve-failover.yml`, schedule `*/5 * * * *`
-4. Survey: `failover_action` (enum sync, failover, failback) and `failover_only_vmids` (string)
+### Where the copies go
 
-Then tag your VMs.
+By default the ZFS storage with the most free space. If you want a specific one, set it per host in the inventory:
+
+```
+pve2 ansible_host=192.168.1.12 ansible_user=root failover_storage=local-zfs
+```
+
+Once jobs exist they stay where they are.
 
 ## By hand
 
-- `failover_action=failover failover_only_vmids=100`: move VM 100 to the other host now. Clean shutdown, last sync, start there. With both hosts up it moves back on the next run (failback), so this is more for testing.
-- `failover_action=failback`: move everything that runs on the wrong host back now
+```
+# move VM 100 to the other host now (clean shutdown, last sync, start there)
+ansible-playbook -i inventory.ini pve-failover.yml -e failover_nodes=pve1:pve2 -e failover_action=failover -e failover_only_vmids=100
+
+# move everything that runs on the wrong host back now
+ansible-playbook -i inventory.ini pve-failover.yml -e failover_nodes=pve1:pve2 -e failover_action=failback
+```
+
+With both hosts up a moved VM goes back on the next scheduled run (failback), so `failover` by hand is more for testing.
+
+## Check if it works
+
+On the hosts:
+
+```
+pve-zsync list                    # jobs and last sync, state should be ok
+crontab -l | grep pve-failover    # failover check every minute
+journalctl -t pve-failover        # what the failover check did
+ls /var/lib/pve-failover/         # what this host knows about the other one
+```
+
+## Test it
+
+Do these with a VM that's not too important:
+
+1. Shut the VM down in Proxmox. It should stay off after the next run.
+2. Shut it down inside the guest. It should be running again after the next run.
+3. Move it by hand with `failover_action=failover`. It runs on the other host, and after the next run it's back home.
+4. Real outage: `poweroff` on one host, leave it off for more than 5 min. After 3 to 4 min the other host starts the copy (`journalctl -t pve-failover -f`). Power the host back on, the VM stays off there and moves back on the next run.
+
+## Remove
+
+1. Stop your schedule (cron), otherwise the next run sets everything up again
+2. If a VM runs on the wrong host, run `failover_action=failback` first
+3. Run:
+   ```
+   ansible-playbook -i inventory.ini pve-failover.yml -e failover_nodes=pve1:pve2 -e failover_action=remove
+   ```
+
+That removes the sync jobs, the copies, the replication snapshots, the tag (from the VMs and the list), the failover check and its files, and turns onboot back on. Both hosts have to be up. Left in place: the pve-zsync package and the SSH keys between the hosts.
+
+Only one VM: just remove the tag, the next run cleans it up.
+
+## Troubleshooting
+
+- `unexpected path` from pve-zsync: an SSH login banner on the other host. The playbook hides it for the sync address, if you see it anyway check `/root/.ssh/config`.
+- `No common base snapshot` / `destination has snapshots`: the VM was recreated or restored. The copy gets discarded and synced again on the next run, nothing to do.
+- `disks on local (not ZFS), not replicated`: move the disk to ZFS.
+- A sync fails (network, space): the run ends with an error, but starting and failback still happened before that.
 
 ## Things to know
 
 - If the original host died, you lose what changed since the last sync (max. 5 min). Same as Proxmox HA with replication.
+- Replication is not a backup. Delete something in the VM and it's gone on the copy 5 min later.
 - After a failback the VM is replicated again in full, Proxmox only sends the changes.
 - Proxmox resets a hung host with the hardware watchdog. This doesn't. A host that hangs for more than 3 min and then comes back can run a VM twice until the next run stops one.
 - onboot is turned off for tagged VMs, the playbook starts them. Removing the tag turns it back on.

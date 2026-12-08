@@ -1,11 +1,16 @@
 ---
 # Purpose: Replication + HA for tagged VMs between two Proxmox hosts without cluster,
 #          built like Proxmox storage replication (pvesr) + HA manager.
-# Target:  the two hosts in failover_nodes (e.g. "pve:pve2")
-# Survey failover_action:
-#   sync      schedule every 5 min: replicate, start VMs that run nowhere, fail back
+# Target:  the two hosts in failover_nodes (e.g. "pve1:pve2")
+# Run:     every 5 minutes (cron or any scheduler):
+#            ansible-playbook -i inventory.ini pve-failover.yml -e failover_nodes=pve1:pve2
+# failover_action:
+#   sync      (default) replicate, start VMs that run nowhere, fail back
 #   failover  move the VMs in failover_only_vmids to the other host now (like "migrate")
 #   failback  move copies that run here back to their own host now
+#   remove    undo everything on both hosts (stop the schedule first)
+# Optional host var failover_storage: ZFS storage for the copies on that host
+#   (e.g. "local-zfs"), default: the one existing jobs use, else the biggest.
 #
 # A VM with tag failover-replicate gets replication + HA, nothing else to set.
 # Same behaviour as Proxmox:
@@ -24,11 +29,8 @@
 # replicated again.
 #
 # The hosts decide themselves (cron every minute, /usr/local/sbin/pve-failover,
-# content below), Semaphore is not needed for a failover. onboot is off for these
-# VMs, they are started by the playbook or the cron job.
-#
-# Semaphore: template + variable group (only failover_nodes), schedule every
-# 5 minutes, survey failover_action + failover_only_vmids.
+# content below), the Ansible box is not needed for a failover. onboot is off
+# for these VMs, they are started by the playbook or the cron job.
 
 # 1. Both hosts: find tagged VMs, onboot off, read keys
 - name: Collect
@@ -36,8 +38,8 @@
   become: true
   gather_facts: false
 
-  # Example, set in the Semaphore variable group or the inventory:
-  #   failover_nodes: "pve1:pve2"  the two hosts (inventory names), separated by ":"
+  # failover_nodes: the two hosts (inventory names), separated by ":", as extra var
+  #   -e failover_nodes=pve1:pve2 (used for hosts:, so not from the inventory)
 
   tasks:
     # Not reachable (outage): end quietly here, the other host carries on
@@ -90,6 +92,7 @@
         pvesh set /cluster/options --registered-tags "${tags:+$tags;}failover-replicate" && echo changed
       register: failover_regtag
       changed_when: "'changed' in failover_regtag.stdout"
+      when: failover_action | default('sync') != 'remove'
 
     # All VM IDs of this host (tagged or not), e.g. "100 101 103"
     - name: List all VMs
@@ -104,6 +107,7 @@
       loop: "{{ failover_tagged.stdout_lines }}"
       register: failover_onboot
       changed_when: "'changed' in failover_onboot.stdout"
+      when: failover_action | default('sync') != 'remove'
 
     # Own addresses without prefix, IPv4 first, e.g. "192.168.1.11", "100.64.0.11", "2001:db8::11"
     - name: Read own addresses
@@ -114,7 +118,8 @@
       changed_when: false
 
     # ZFS storage for the copies from the other host: "<storage> <pool>", e.g. "local-zfs rpool/data".
-    # The one existing sync jobs use (--dest), otherwise the one with the most free space.
+    # The one existing sync jobs use (--dest), else failover_storage (host var), else the
+    # one with the most free space.
     - name: Find ZFS storage
       ansible.builtin.shell: |
         used=$(sed -n -E 's/.* --dest ([^ ]+) .*/\1/p' /etc/cron.d/pve-zsync 2>/dev/null | head -1)
@@ -122,7 +127,10 @@
           pool=$(awk -v s="$storage" '$1 == "zfspool:" {f = ($2 == s); next} f && $1 == "pool" {print $2; exit}' /etc/pve/storage.cfg)
           echo "$storage $pool"
         done > /tmp/pve-failover-zfs
-        grep -m1 " $used\$" /tmp/pve-failover-zfs || tail -1 /tmp/pve-failover-zfs
+        want="{{ failover_storage | default('') }}"
+        if [ -n "$used" ] && grep -m1 " $used\$" /tmp/pve-failover-zfs; then :
+        elif [ -n "$want" ]; then grep -m1 "^$want " /tmp/pve-failover-zfs
+        else tail -1 /tmp/pve-failover-zfs; fi
         rm -f /tmp/pve-failover-zfs
       register: failover_zfs
       changed_when: false
@@ -151,7 +159,7 @@
 
   # Survey values (defaults)
   vars:
-    failover_action: sync          # sync | failover | failback
+    failover_action: sync          # sync | failover | failback | remove
     failover_only_vmids: ""        # e.g. "100" or "100,301": only these VMs, empty = all
 
   tasks:
@@ -521,7 +529,7 @@
 
     # --- automatic: every host decides itself ------------------------------
 
-    # Runs every minute from cron, also when Semaphore is gone. The files in /run
+    # Runs every minute from cron, also when the Ansible box is gone. The files in /run
     # keep the start of a state (gone after reboot).
     - name: Failover check on this host
       ansible.builtin.copy:
@@ -753,6 +761,81 @@
             pveum user token delete root@pam {{ (failover_token.stdout | from_json)['full-tokenid'] | split('!') | last }}
           delegate_to: "{{ failover_peer }}"
           when: failover_token.stdout | default('') | length > 0
+
+    # --- remove: undo everything on this host --------------------------------
+    # Both hosts must be up. Stop the schedule first, otherwise the next run sets
+    # it up again. Left in place: pve-zsync package, SSH keys and known_hosts
+    # entries between the hosts (they may have been there before).
+
+    - name: Remove
+      when: failover_action == 'remove'
+      block:
+        - name: Both hosts must be up
+          ansible.builtin.assert:
+            that: failover_peer_up
+            fail_msg: "{{ failover_peer }} is not reachable, remove needs both hosts"
+
+        - name: No copy may run here
+          ansible.builtin.assert:
+            that: failover_state | default([]) | selectattr('standby', 'in', ['running', 'stopped']) | list | length == 0
+            fail_msg: "copies run here after a failover, run failback first"
+
+        # All jobs, also for VMs that lost the tag or are gone
+        - name: Remove all sync jobs
+          ansible.builtin.shell: |
+            pve-zsync list | awk 'NR > 1 {print $1, $2}' | while read -r source name; do
+              pve-zsync destroy --source "$source" --name "$name" && echo "removed $source $name"
+            done
+          register: failover_rm_jobs
+          changed_when: failover_rm_jobs.stdout | length > 0
+
+        # Copies here (disks + config copies) of every VM that does not exist here
+        - name: Remove all copies here
+          ansible.builtin.shell: |
+            for conf in {{ failover_conf_dir }}/*.conf.qemu.rep_*; do
+              [ -f "$conf" ] || continue
+              vmid=$(basename "$conf" | cut -d. -f1)
+              if ! qm status "$vmid" >/dev/null 2>&1; then
+                zfs list -H -o name | grep -E "^{{ failover_me.dataset }}/vm-$vmid-disk-[0-9]+\$" | xargs -r -n1 zfs destroy -r
+                echo "removed copy $vmid"
+              fi
+              rm -f "$conf"
+            done
+          register: failover_rm_copies
+          changed_when: failover_rm_copies.stdout | length > 0
+
+        # Own tagged VMs: replication snapshots away, tag away, onboot back on
+        - name: Clean up own VMs
+          ansible.builtin.shell: |
+            vmid={{ item.split()[0] }}
+            zfs list -H -t snapshot -o name | grep -E "/vm-$vmid-disk-[0-9]+@rep_" | xargs -r -n1 zfs destroy
+            tags=$(qm config "$vmid" | sed -n 's/^tags: //p' | tr ';' '\n' | grep -vx 'failover-replicate' | paste -sd ';')
+            if [ -n "$tags" ]; then qm set "$vmid" --tags "$tags"; else qm set "$vmid" --delete tags; fi
+            qm set "$vmid" --onboot 1
+          loop: "{{ failover_tagged.stdout_lines }}"
+          loop_control:
+            label: "{{ item.split()[:2] | join(' ') }}"
+
+        - name: Remove failover check from cron
+          ansible.builtin.cron:
+            name: pve-failover (utils/pve-failover.yml)
+            state: absent
+
+        - name: Remove failover files
+          ansible.builtin.shell: rm -rf /usr/local/sbin/pve-failover /var/lib/pve-failover /run/pve-failover-*
+          changed_when: true
+
+        - name: Remove SSH config block
+          ansible.builtin.blockinfile:
+            path: /root/.ssh/config
+            marker: "# {mark} utils/pve-failover.yml"
+            state: absent
+
+        - name: Unregister tag
+          ansible.builtin.shell: |
+            tags=$(sed -n 's/^registered-tags: //p' /etc/pve/datacenter.cfg | tr ';' '\n' | grep -vx 'failover-replicate' | paste -sd ';')
+            if [ -n "$tags" ]; then pvesh set /cluster/options --registered-tags "$tags"; else pvesh set /cluster/options --delete registered-tags; fi
+          changed_when: true
 
     # Other sync errors (network, space) are reported as errors, at the end: like
     # Proxmox, a failed replication does not stop HA
