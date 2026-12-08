@@ -1,5 +1,7 @@
 # pve-failover
 
+Blog post (German): https://selfhosted.rzen.at/proxmox-failover-ohne-cluster/
+
 Replication and automatic failover for Proxmox VE VMs between two standalone hosts. No cluster, no QDevice, nothing from the hoster. Just one Ansible playbook.
 
 I have two Proxmox hosts at Hetzner in different datacenters, 33 ms apart. That's too much for a real cluster (corosync wants low latency), so no pvesr and no HA manager. pve-zsync can replicate without a cluster, but if a host dies you start the copies by hand. I wanted it to work like Proxmox HA does, so I built it.
