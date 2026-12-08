@@ -22,6 +22,19 @@ The failover check runs on the hosts themselves (cron), so it works even if your
 
 Addresses, ZFS storage and pool are found by the playbook. The only thing you set is which two hosts belong together.
 
+## What if Ansible is down?
+
+The failover doesn't need Ansible. The check runs from cron on both hosts and each one decides itself. If the box with Ansible sits on the host that died, the other host still starts the copies.
+
+What's missing without Ansible:
+
+- No replication. The copies get older every minute, so an outage in that time loses more than 5 min.
+- Newly tagged VMs are not set up, removed tags are not cleaned up
+- Crashed VMs are not started again
+- Failback waits until Ansible runs again, the VMs keep running on the other host
+
+So better run Ansible on a box that is not on one of the two hosts, and check in your monitoring that the run goes through every 5 min. `pve-zsync list` shows the last sync per VM.
+
 ## Compared to Proxmox
 
 I read the docs and the pvesr source on the host and tried to behave the same:
