@@ -41,6 +41,33 @@
   # failover_nodes: the two hosts (inventory names), separated by ":", as extra var
   #   -e failover_nodes=pve1:pve2 (used for hosts:, so not from the inventory)
 
+  vars:
+    # Shell function, also used in /usr/local/sbin/pve-failover.
+    # "want <vmid> <status>" prints on/off like the HA request state: "off" if the VM was
+    # last shut down or stopped in Proxmox (task log qmshutdown/qmstop), otherwise "on"
+    # (running, crashed, shut down inside the guest). Shutdowns from the last host
+    # shutdown (task "stopall" before the current boot) do not count: after a host
+    # reboot the VMs run again, like HA. VMs stopped by self-fencing (file fenced) stay "on".
+    failover_want_sh: &failover_want |
+      want() {
+          boot=$(printf '%08X' "$(awk '/^btime/ {print $2}' /proc/stat)")
+          last=$(cat /var/log/pve/tasks/index.1 /var/log/pve/tasks/index /var/log/pve/tasks/active 2>/dev/null |
+              awk -F: -v id="$1" -v boot="$boot" '
+                  $6 == "stopall" && $5 < boot && $5 > from {from = $5; split($9, end, " "); to = end[1]}
+                  $7 == id && $6 ~ /^qm(start|shutdown|stop|reboot|restore|tunnel|igrate)$/ {n++; at[n] = $5; type[n] = $6}
+                  END {
+                      for (i = 1; i <= n; i++) {
+                          if (type[i] ~ /^qm(shutdown|stop)$/ && at[i] >= from && at[i] <= to) continue
+                          if (at[i] >= latest) {latest = at[i]; result = type[i]}
+                      }
+                      print result
+                  }')
+          case "$last" in qmshutdown|qmstop) result=off ;; *) result=on ;; esac
+          [ "$2" = running ] && result=on
+          grep -qx "$1" /var/lib/pve-failover/fenced 2>/dev/null && result=on
+          echo "$result"
+      }
+
   tasks:
     # Not reachable (outage): end quietly here, the other host carries on
     - name: Check connection
@@ -53,12 +80,10 @@
       when: failover_ping.unreachable | default(false)
 
     # One line per tagged VM: "<vmid> <name> <status> <want>", e.g. "301 mail running on"
-    # want like Proxmox HA: "off" if the VM was last shut down or stopped in Proxmox
-    # (task log qmshutdown/qmstop), otherwise "on" (running, crashed, shut down
-    # inside the guest, host reboot). VMs stopped by self-fencing (file fenced)
-    # stay "on".
+    # (want: see failover_want_sh above). VM without name: "vm<vmid>".
     - name: Find tagged VMs
       ansible.builtin.shell: |
+        {{ failover_want_sh }}
         for conf in /etc/pve/qemu-server/*.conf; do
           sed '/^\[/q' "$conf" | grep -qE '^tags:(.*;)? *failover-replicate *(;|$)' || continue
           vmid=$(basename "$conf" .conf)
@@ -70,15 +95,10 @@
             continue
           fi
           name=$(sed -n 's/^name: //p' "$conf" | head -1 | cut -d. -f1)
+          [ -n "$name" ] || name="vm$vmid"
           status=$(qm status "$vmid" | awk '{print $2}')
-          last=$(cat /var/log/pve/tasks/index /var/log/pve/tasks/active 2>/dev/null |
-                 awk -F: -v id="$vmid" '$7 == id && $6 ~ /^qm(start|shutdown|stop|reboot|restore|tunnel|igrate)$/ {print $5, $6}' | sort | tail -1 | cut -d' ' -f2)
-          want=on
-          case "$last" in qmshutdown|qmstop) want=off ;; esac
-          [ "$status" = running ] && want=on
-          grep -qx "$vmid" /var/lib/pve-failover/fenced 2>/dev/null && want=on
-          [ "$status" = running ] && sed -i "/^$vmid\$/d" /var/lib/pve-failover/fenced 2>/dev/null
-          echo "$vmid $name $status $want"
+          echo "$vmid $name $status $(want "$vmid" "$status")"
+          if [ "$status" = running ] && [ -f /var/lib/pve-failover/fenced ]; then sed -i "/^$vmid\$/d" /var/lib/pve-failover/fenced; fi
         done
       register: failover_tagged
       changed_when: false
@@ -161,6 +181,7 @@
   vars:
     failover_action: sync          # sync | failover | failback | remove
     failover_only_vmids: ""        # e.g. "100" or "100,301": only these VMs, empty = all
+    failover_want_sh: *failover_want
 
   tasks:
     - name: Check connection
@@ -226,6 +247,7 @@
         # Which IPv4 does pve-zsync pull from? If jobs exist: their address (stays
         # fixed, otherwise duplicate jobs appear). Otherwise the first that answers:
         # private networks (192.168/10/172.16-31) first, then the rest (e.g. Tailscale).
+        # Addresses this host has itself (e.g. the same NAT bridge address on both) never count.
         - name: Find way to peer
           ansible.builtin.shell: |
             {% set known = failover_jobs.stdout_lines[1:] | map('split', ':') | map('first') | select('in', hostvars[failover_peer].failover_ips.stdout_lines) | list %}
@@ -234,7 +256,7 @@
             {% else %}
             for address in {{ ((hostvars[failover_peer].failover_ips.stdout_lines | select('match', '^(192\\.168|10|172\\.(1[6-9]|2[0-9]|3[01]))\\.') | list)
                               + (hostvars[failover_peer].failover_ips.stdout_lines | select('match', '^[0-9.]+$') | list)
-                              ) | unique | join(' ') }}; do
+                              ) | unique | reject('in', failover_ips.stdout_lines) | join(' ') }}; do
               ping -c 3 -W 2 "$address" >/dev/null && { echo "$address"; exit 0; }
             done
             exit 1
@@ -246,7 +268,7 @@
           ansible.builtin.set_fact:
             failover_peer_cfg:
               address: "{{ failover_way.stdout }}"
-              ping: "{{ hostvars[failover_peer].failover_ips.stdout_lines }}"
+              ping: "{{ hostvars[failover_peer].failover_ips.stdout_lines | reject('in', failover_ips.stdout_lines) | list }}"
 
         - name: Directory for peer data
           ansible.builtin.file:
@@ -273,10 +295,16 @@
         msg: "{{ failover_peer }} is unreachable and was never reached before - nothing known about it"
       when: not failover_peer_up and failover_peer_cfg.address is not defined
 
-    # Peer up: VM list from there ("301 mail running on")
+    # Peer up: VM list from there ("301 mail running on"). Name = name of the existing
+    # job if there is one: pve-zsync finds its snapshots by job name, a VM renamed
+    # on the peer keeps replicating under the old name.
     - name: VM list from peer
       ansible.builtin.set_fact:
-        failover_vms: "{{ failover_vms | default([]) + [{'vmid': item.split()[0], 'name': item.split()[1], 'primary': item.split()[2], 'want': item.split()[3]}] }}"
+        failover_vms: >-
+          {{ failover_vms | default([]) + [{'vmid': item.split()[0],
+             'name': failover_jobs.stdout_lines[1:] | select('match', (failover_peer_cfg.address | regex_escape) ~ ':' ~ item.split()[0] ~ '\\s')
+                     | map('split') | map(attribute=1) | first | default(item.split()[1]),
+             'primary': item.split()[2], 'want': item.split()[3]}] }}
       loop: "{{ hostvars[failover_peer].failover_tagged.stdout_lines }}"
       when:
         - failover_peer_up
@@ -543,6 +571,7 @@
           #   {{ failover_peer }} gone, internet gone   -> cut off: stop own VMs after 1 min
           #   {{ failover_peer }} gone, internet up     -> it failed: start its copies here after 3 min
           PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+          {{ failover_want_sh }}
           peer="{{ failover_peer_cfg.ping | default([]) | join(' ') }}"
           internet="1.1.1.1 9.9.9.9 8.8.8.8"
           now=$(date +%s)
@@ -603,8 +632,24 @@
                       -e 's/^((ide|sata|scsi)[0-9]+): .*media=cdrom.*/\1: none,media=cdrom/' \
                       -e 's/^((scsi|virtio|sata|ide|efidisk|tpmstate|unused)[0-9]+): [^:,]+:/\1: {{ failover_me.storage }}:/' \
                       "$conf" > /etc/pve/qemu-server/$vmid.conf
-                  qm start "$vmid"
+                  # Does not start (e.g. bridge missing): config away, job on again, so the
+                  # copy is not taken for a newer state later
+                  qm start "$vmid" && continue
+                  logger -t pve-failover "copy of VM $vmid ($name) does not start, back to standby"
+                  rm -f /etc/pve/qemu-server/$vmid.conf
+                  pve-zsync enable --source {{ failover_peer_cfg.address | default('') }}:$vmid --name "$name"
               done
+
+          # VMs here that should run but do not, while the Ansible box can not start
+          # them: stopped by self-fencing, or this host rebooted while the other was gone
+          for conf in /etc/pve/qemu-server/*.conf; do
+              sed '/^\[/q' "$conf" | grep -qE '^tags:(.*;)? *failover-replicate *(;|$)' || continue
+              vmid=$(basename "$conf" .conf)
+              status=$(qm status "$vmid" | awk '{print $2}')
+              [ "$status" = stopped ] && [ "$(want "$vmid" "$status")" = on ] || continue
+              logger -t pve-failover "{{ failover_peer }} down: starting VM $vmid"
+              qm start "$vmid" && sed -i "/^$vmid\$/d" /var/lib/pve-failover/fenced 2>/dev/null
+          done
       when: failover_action == 'sync' and failover_peer_cfg.address is defined
 
     - name: Failover check every minute
@@ -706,9 +751,9 @@
           changed_when: false
 
         # Delete the old copy on the peer (state of the outage), otherwise the
-        # VM ID is taken there
+        # VM ID is taken there. No --purge: that also takes the VM out of backup jobs.
         - name: Remove outdated VM on peer
-          ansible.builtin.command: qm destroy {{ item.vmid }} --destroy-unreferenced-disks 1 --purge 1
+          ansible.builtin.command: qm destroy {{ item.vmid }} --destroy-unreferenced-disks 1
           delegate_to: "{{ failover_peer }}"
           loop: "{{ failover_back | rejectattr('primary', 'eq', 'absent') | list }}"
           loop_control:
@@ -804,17 +849,24 @@
           register: failover_rm_copies
           changed_when: failover_rm_copies.stdout | length > 0
 
-        # Own tagged VMs: replication snapshots away, tag away, onboot back on
+        # Own tagged VMs: tag away. Replicated ones (on ZFS): replication snapshots
+        # away, onboot back on. Output e.g. "cleaned 301"
         - name: Clean up own VMs
           ansible.builtin.shell: |
-            vmid={{ item.split()[0] }}
-            zfs list -H -t snapshot -o name | grep -E "/vm-$vmid-disk-[0-9]+@rep_" | xargs -r -n1 zfs destroy
-            tags=$(qm config "$vmid" | sed -n 's/^tags: //p' | tr ';' '\n' | grep -vx 'failover-replicate' | paste -sd ';')
-            if [ -n "$tags" ]; then qm set "$vmid" --tags "$tags"; else qm set "$vmid" --delete tags; fi
-            qm set "$vmid" --onboot 1
-          loop: "{{ failover_tagged.stdout_lines }}"
-          loop_control:
-            label: "{{ item.split()[:2] | join(' ') }}"
+            for conf in /etc/pve/qemu-server/*.conf; do
+              sed '/^\[/q' "$conf" | grep -qE '^tags:(.*;)? *failover-replicate *(;|$)' || continue
+              vmid=$(basename "$conf" .conf)
+              tags=$(sed '/^\[/q' "$conf" | sed -n 's/^tags: //p' | tr ';' '\n' | grep -vx 'failover-replicate' | paste -sd ';')
+              if [ -n "$tags" ]; then qm set "$vmid" --tags "$tags"; else qm set "$vmid" --delete tags; fi >/dev/null
+              case " {{ failover_tagged.stdout_lines | map('split') | map('first') | join(' ') }} " in
+                *" $vmid "*)
+                  zfs list -H -t snapshot -o name | grep -E "/vm-$vmid-disk-[0-9]+@rep_" | xargs -r -n1 zfs destroy
+                  qm set "$vmid" --onboot 1 >/dev/null ;;
+              esac
+              echo "cleaned $vmid"
+            done
+          register: failover_rm_vms
+          changed_when: failover_rm_vms.stdout | length > 0
 
         - name: Remove failover check from cron
           ansible.builtin.cron:

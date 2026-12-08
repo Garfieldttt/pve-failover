@@ -15,7 +15,7 @@ You put the tag `failover-replicate` on a VM and that's it.
 - Other host gone for 3 min and internet still up: it starts the copies of its VMs
 - Host lost the other one AND the internet for 1 min: it's cut off and stops its own tagged VMs (that's the fencing part, so nothing runs twice)
 - Host is back: the VMs move home live on the next run (failback)
-- VM shut down or stopped in Proxmox stays off. Crashed or shut down inside the guest gets started again. Same as HA with request state started.
+- VM shut down or stopped in Proxmox stays off. Crashed, shut down inside the guest or host rebooted: it gets started again. Same as HA with request state started.
 - Tag removed: job and copy are deleted
 - VM recreated or restored from backup: the copy no longer matches, it gets thrown away and replicated again
 - Registers the tag in Proxmox so you can just pick it from the list
@@ -140,6 +140,7 @@ Only one VM: just remove the tag, the next run cleans it up.
 - `unexpected path` from pve-zsync: an SSH login banner on the other host. The playbook hides it for the sync address, if you see it anyway check `/root/.ssh/config`.
 - `No common base snapshot` / `destination has snapshots`: the VM was recreated or restored. The copy gets discarded and synced again on the next run, nothing to do.
 - `disks on local (not ZFS), not replicated`: move the disk to ZFS.
+- `does not start, back to standby` in `journalctl -t pve-failover`: the copy didn't start on the other host (bridge missing, not enough RAM). The job is turned on again, fix the cause.
 - A sync fails (network, space): the run ends with an error, but starting and failback still happened before that.
 
 ## Things to know
@@ -147,6 +148,7 @@ Only one VM: just remove the tag, the next run cleans it up.
 - If the original host died, you lose what changed since the last sync (max. 5 min). Same as Proxmox HA with replication.
 - Replication is not a backup. Delete something in the VM and it's gone on the copy 5 min later.
 - After a failback the VM is replicated again in full, Proxmox only sends the changes.
+- If the two hosts can't reach each other but both still have internet, both think the other one died and the VMs run twice. So give them more than one way to each other (LAN or vSwitch plus public address or VPN), the check pings all addresses of the other host.
 - Proxmox resets a hung host with the hardware watchdog. This doesn't. A host that hangs for more than 3 min and then comes back can run a VM twice until the next run stops one.
 - onboot is turned off for tagged VMs, the playbook starts them. Removing the tag turns it back on.
 - Domain controllers work, but think about it: a copy that is up to 5 min old is a USN rollback risk if something changed in AD in that time.
