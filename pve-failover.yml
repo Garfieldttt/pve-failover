@@ -1,0 +1,765 @@
+---
+# Purpose: Replication + HA for tagged VMs between two Proxmox hosts without cluster,
+#          built like Proxmox storage replication (pvesr) + HA manager.
+# Target:  the two hosts in failover_nodes (e.g. "pve:pve2")
+# Survey failover_action:
+#   sync      schedule every 5 min: replicate, start VMs that run nowhere, fail back
+#   failover  move the VMs in failover_only_vmids to the other host now (like "migrate")
+#   failback  move copies that run here back to their own host now
+#
+# A VM with tag failover-replicate gets replication + HA, nothing else to set.
+# Same behaviour as Proxmox:
+#   Replication  copy on the other host (ZFS, pve-zsync), only the latest state
+#                is kept (pvesr: one replication snapshot per job)
+#   Tag removed  job removed, copy deleted (pvesr: deleting a job removes the copy)
+#   VM deleted   copy stays (pvesr: "purge" only removes the job)
+#   Fencing      a host that loses the other host AND the internet stops its VMs after 1 min
+#                (HA: watchdog after 60 s without quorum; internet = third vote)
+#   Recovery     other host gone for 3 min, internet here: start the copies here
+#                (HA: "about 2 minutes")
+#   Failback     host is back: VMs move home live on the next run
+#                (HA: failback default 1)
+# Difference: copy without common snapshot (VM recreated, restored from backup).
+# pvesr stops and wants the copy removed by hand; here it is discarded and
+# replicated again.
+#
+# The hosts decide themselves (cron every minute, /usr/local/sbin/pve-failover,
+# content below), Semaphore is not needed for a failover. onboot is off for these
+# VMs, they are started by the playbook or the cron job.
+#
+# Semaphore: template + variable group (only failover_nodes), schedule every
+# 5 minutes, survey failover_action + failover_only_vmids.
+
+# 1. Both hosts: find tagged VMs, onboot off, read keys
+- name: Collect
+  hosts: "{{ failover_nodes }}"
+  become: true
+  gather_facts: false
+
+  # Example, set in the Semaphore variable group or the inventory:
+  #   failover_nodes: "pve1:pve2"  the two hosts (inventory names), separated by ":"
+
+  tasks:
+    # Not reachable (outage): end quietly here, the other host carries on
+    - name: Check connection
+      ansible.builtin.ping:
+      ignore_unreachable: true
+      register: failover_ping
+
+    - name: Stop here if unreachable
+      ansible.builtin.meta: end_host
+      when: failover_ping.unreachable | default(false)
+
+    # One line per tagged VM: "<vmid> <name> <status> <want>", e.g. "301 mail running on"
+    # want like Proxmox HA: "off" if the VM was last shut down or stopped in Proxmox
+    # (task log qmshutdown/qmstop), otherwise "on" (running, crashed, shut down
+    # inside the guest, host reboot). VMs stopped by self-fencing (file fenced)
+    # stay "on".
+    - name: Find tagged VMs
+      ansible.builtin.shell: |
+        for conf in /etc/pve/qemu-server/*.conf; do
+          sed '/^\[/q' "$conf" | grep -qE '^tags:(.*;)? *failover-replicate *(;|$)' || continue
+          vmid=$(basename "$conf" .conf)
+          # pve-zsync only does ZFS: skip VMs with other disks (like Proxmox: only that VM)
+          notzfs=$(sed '/^\[/q' "$conf" | grep -v 'media=cdrom' | sed -n -E 's/^(scsi|virtio|sata|ide|efidisk|tpmstate)[0-9]+: ([^:,]+):.*/\2/p' | sort -u |
+                   while read -r storage; do grep -qx "zfspool: $storage" /etc/pve/storage.cfg || echo "$storage"; done)
+          if [ -n "$notzfs" ]; then
+            echo "VM $vmid: disks on $(echo $notzfs) (not ZFS), not replicated" >&2
+            continue
+          fi
+          name=$(sed -n 's/^name: //p' "$conf" | head -1 | cut -d. -f1)
+          status=$(qm status "$vmid" | awk '{print $2}')
+          last=$(cat /var/log/pve/tasks/index /var/log/pve/tasks/active 2>/dev/null |
+                 awk -F: -v id="$vmid" '$7 == id && $6 ~ /^qm(start|shutdown|stop|reboot|restore|tunnel|igrate)$/ {print $5, $6}' | sort | tail -1 | cut -d' ' -f2)
+          want=on
+          case "$last" in qmshutdown|qmstop) want=off ;; esac
+          [ "$status" = running ] && want=on
+          grep -qx "$vmid" /var/lib/pve-failover/fenced 2>/dev/null && want=on
+          [ "$status" = running ] && sed -i "/^$vmid\$/d" /var/lib/pve-failover/fenced 2>/dev/null
+          echo "$vmid $name $status $want"
+        done
+      register: failover_tagged
+      changed_when: false
+
+    # Register the tag in Proxmox (Datacenter > Options > Registered Tags):
+    # then just pick it from the list on the VM
+    - name: Register tag
+      ansible.builtin.shell: |
+        tags=$(sed -n 's/^registered-tags: //p' /etc/pve/datacenter.cfg)
+        echo "$tags" | tr ';' '\n' | grep -qx 'failover-replicate' && exit 0
+        pvesh set /cluster/options --registered-tags "${tags:+$tags;}failover-replicate" && echo changed
+      register: failover_regtag
+      changed_when: "'changed' in failover_regtag.stdout"
+
+    # All VM IDs of this host (tagged or not), e.g. "100 101 103"
+    - name: List all VMs
+      ansible.builtin.shell: ls /etc/pve/qemu-server/ | sed -n 's/\.conf$//p'
+      register: failover_all_vms
+      changed_when: false
+
+    - name: Disable onboot
+      ansible.builtin.shell: |
+        qm config {{ item.split()[0] }} | grep -q '^onboot: 1' || exit 0
+        qm set {{ item.split()[0] }} --onboot 0 >/dev/null && echo changed
+      loop: "{{ failover_tagged.stdout_lines }}"
+      register: failover_onboot
+      changed_when: "'changed' in failover_onboot.stdout"
+
+    # Own addresses without prefix, IPv4 first, e.g. "192.168.1.11", "100.64.0.11", "2001:db8::11"
+    - name: Read own addresses
+      ansible.builtin.shell: |
+        ip -4 -o addr show scope global | awk '{split($4, a, "/"); print a[1]}'
+        ip -6 -o addr show scope global | awk '{split($4, a, "/"); print a[1]}'
+      register: failover_ips
+      changed_when: false
+
+    # ZFS storage for the copies from the other host: "<storage> <pool>", e.g. "local-zfs rpool/data".
+    # The one existing sync jobs use (--dest), otherwise the one with the most free space.
+    - name: Find ZFS storage
+      ansible.builtin.shell: |
+        used=$(sed -n -E 's/.* --dest ([^ ]+) .*/\1/p' /etc/cron.d/pve-zsync 2>/dev/null | head -1)
+        pvesm status --content images | awk 'NR > 1 && $2 == "zfspool" && $3 == "active" {print $6, $1}' | sort -n | while read -r free storage; do
+          pool=$(awk -v s="$storage" '$1 == "zfspool:" {f = ($2 == s); next} f && $1 == "pool" {print $2; exit}' /etc/pve/storage.cfg)
+          echo "$storage $pool"
+        done > /tmp/pve-failover-zfs
+        grep -m1 " $used\$" /tmp/pve-failover-zfs || tail -1 /tmp/pve-failover-zfs
+        rm -f /tmp/pve-failover-zfs
+      register: failover_zfs
+      changed_when: false
+      failed_when: failover_zfs.stdout | length == 0
+
+    - name: Warn about VMs not on ZFS
+      ansible.builtin.debug:
+        msg: "WARNING: {{ item }}"
+      loop: "{{ failover_tagged.stderr_lines }}"
+
+    # For known_hosts and authorized_keys on the other host
+    - name: Read host key and root key
+      ansible.builtin.slurp:
+        src: "{{ item }}"
+      loop:
+        - /etc/ssh/ssh_host_ed25519_key.pub
+        - /root/.ssh/id_rsa.pub
+      register: failover_keys
+
+# 2. Both hosts: each one takes care of the copies of the OTHER host's VMs
+#    ("peer"). Everything below is seen from the host that holds the copies.
+- name: Act
+  hosts: "{{ failover_nodes }}"
+  become: true
+  gather_facts: false
+
+  # Survey values (defaults)
+  vars:
+    failover_action: sync          # sync | failover | failback
+    failover_only_vmids: ""        # e.g. "100" or "100,301": only these VMs, empty = all
+
+  tasks:
+    - name: Check connection
+      ansible.builtin.ping:
+      ignore_unreachable: true
+      register: failover_ping
+
+    - name: Stop here if unreachable
+      ansible.builtin.meta: end_host
+      when: failover_ping.unreachable | default(false)
+
+    # --- State: which VMs, where do they run ------------------------------
+
+    # peer = the other host. failover_me: where the copies go here
+    # (storage + ZFS pool, found in play 1).
+    # failover_only: list from "100,301" (survey gives text), empty = all
+    - name: Who is who
+      ansible.builtin.set_fact:
+        failover_peer: "{{ failover_nodes.split(':') | reject('eq', inventory_hostname) | first }}"
+        failover_me:
+          storage: "{{ failover_zfs.stdout.split()[0] }}"
+          dataset: "{{ failover_zfs.stdout.split()[1] }}"
+        failover_only: "{{ (failover_only_vmids | string).replace(' ', '').split(',') | select | list }}"
+
+    # Where pve-zsync puts the config copies: subfolder = last part of the target,
+    # only if it has a path ("rpool/data" -> /var/lib/pve-zsync/data, "tank" -> /var/lib/pve-zsync)
+    - name: Where config copies are
+      ansible.builtin.set_fact:
+        failover_conf_dir: "/var/lib/pve-zsync{{ ('/' ~ failover_me.dataset | basename) if '/' in failover_me.dataset else '' }}"
+
+    - name: Is the peer reachable
+      ansible.builtin.set_fact:
+        failover_peer_up: "{{ hostvars[failover_peer].failover_keys.results is defined }}"
+        failover_peer_file: "/var/lib/pve-failover/{{ failover_peer }}.json"
+
+    - name: Install pve-zsync
+      ansible.builtin.apt:
+        name: pve-zsync
+
+    # Lines after the header, e.g. "192.168.1.11:301  mail  ok  2026-12-08_05:15:01  qemu  ssh"
+    - name: List sync jobs
+      ansible.builtin.command: pve-zsync list
+      register: failover_jobs
+      changed_when: false
+
+    # --- Peer data: find out while it is up, and keep it here -------------
+    # If it goes down there are no hostvars anymore: then the saved file is used,
+    # e.g. {"address": "192.168.1.12", "ping": ["192.168.1.12", "100.64.0.12", ...]}
+
+    - name: Read remembered peer data
+      ansible.builtin.slurp:
+        src: "{{ failover_peer_file }}"
+      register: failover_saved
+      failed_when: false
+
+    - name: Use remembered peer data
+      ansible.builtin.set_fact:
+        failover_peer_cfg: "{{ (failover_saved.content | b64decode | from_json) if failover_saved.content is defined else {} }}"
+
+    - name: Peer is up - collect fresh data
+      when: failover_peer_up
+      block:
+        # Which IPv4 does pve-zsync pull from? If jobs exist: their address (stays
+        # fixed, otherwise duplicate jobs appear). Otherwise the first that answers:
+        # private networks (192.168/10/172.16-31) first, then the rest (e.g. Tailscale).
+        - name: Find way to peer
+          ansible.builtin.shell: |
+            {% set known = failover_jobs.stdout_lines[1:] | map('split', ':') | map('first') | select('in', hostvars[failover_peer].failover_ips.stdout_lines) | list %}
+            {% if known %}
+            echo {{ known[0] }}
+            {% else %}
+            for address in {{ ((hostvars[failover_peer].failover_ips.stdout_lines | select('match', '^(192\\.168|10|172\\.(1[6-9]|2[0-9]|3[01]))\\.') | list)
+                              + (hostvars[failover_peer].failover_ips.stdout_lines | select('match', '^[0-9.]+$') | list)
+                              ) | unique | join(' ') }}; do
+              ping -c 3 -W 2 "$address" >/dev/null && { echo "$address"; exit 0; }
+            done
+            exit 1
+            {% endif %}
+          register: failover_way
+          changed_when: false
+
+        - name: Remember peer data
+          ansible.builtin.set_fact:
+            failover_peer_cfg:
+              address: "{{ failover_way.stdout }}"
+              ping: "{{ hostvars[failover_peer].failover_ips.stdout_lines }}"
+
+        - name: Directory for peer data
+          ansible.builtin.file:
+            path: /var/lib/pve-failover
+            state: directory
+            mode: "0700"
+
+        - name: Save peer data
+          ansible.builtin.copy:
+            dest: "{{ failover_peer_file }}"
+            content: "{{ failover_peer_cfg | to_nice_json }}\n"
+            mode: "0600"
+
+        # VMs of the peer that should run (one ID per line): only these are started
+        # by /usr/local/sbin/pve-failover when the peer goes down
+        - name: Save VMs that should run on peer
+          ansible.builtin.copy:
+            dest: "/var/lib/pve-failover/{{ failover_peer }}.on"
+            content: "{{ hostvars[failover_peer].failover_tagged.stdout_lines | select('search', ' on$') | map('split') | map('first') | join('\n') }}\n"
+            mode: "0600"
+
+    - name: No data about peer
+      ansible.builtin.fail:
+        msg: "{{ failover_peer }} is unreachable and was never reached before - nothing known about it"
+      when: not failover_peer_up and failover_peer_cfg.address is not defined
+
+    # Peer up: VM list from there ("301 mail running on")
+    - name: VM list from peer
+      ansible.builtin.set_fact:
+        failover_vms: "{{ failover_vms | default([]) + [{'vmid': item.split()[0], 'name': item.split()[1], 'primary': item.split()[2], 'want': item.split()[3]}] }}"
+      loop: "{{ hostvars[failover_peer].failover_tagged.stdout_lines }}"
+      when:
+        - failover_peer_up
+        - not failover_only or item.split()[0] in failover_only
+
+    # Peer down: which of its VMs should run (saved on the last run)
+    - name: Read remembered VMs that should run
+      ansible.builtin.slurp:
+        src: "/var/lib/pve-failover/{{ failover_peer }}.on"
+      register: failover_saved_on
+      failed_when: false
+      when: not failover_peer_up
+
+    # Peer down: VM list from the sync jobs ("192.168.1.11:301  mail ...")
+    - name: VM list from sync jobs
+      ansible.builtin.set_fact:
+        failover_vms: >-
+          {{ failover_vms | default([]) + [{'vmid': item.split()[0].split(':')[1], 'name': item.split()[1], 'primary': 'unreachable',
+             'want': 'on' if failover_saved_on.content is not defined or item.split()[0].split(':')[1] in (failover_saved_on.content | b64decode).split() else 'off'}] }}
+      loop: "{{ failover_jobs.stdout_lines[1:] }}"
+      when:
+        - not failover_peer_up
+        - not failover_only or item.split()[0].split(':')[1] in failover_only
+
+    # Status here: running, stopped or empty (VM does not exist here)
+    - name: Read status here
+      ansible.builtin.shell: qm status {{ item.vmid }} 2>/dev/null | awk '{print $2}'
+      loop: "{{ failover_vms | default([]) }}"
+      loop_control:
+        label: "{{ item.vmid }} {{ item.name }}"
+      register: failover_here
+      changed_when: false
+      failed_when: false
+
+    # Result per VM, e.g. {vmid: 301, name: mail, primary: running, standby: absent}
+    # primary = status on its own host (peer), standby = status of the copy here
+    - name: Combine status
+      ansible.builtin.set_fact:
+        failover_state: "{{ failover_state | default([]) + [item.item | combine({'standby': item.stdout or 'absent'})] }}"
+      loop: "{{ failover_here.results }}"
+      loop_control:
+        label: "{{ item.item.vmid }}"
+
+    - name: Show state
+      ansible.builtin.debug:
+        msg:
+          - "copies of {{ failover_peer }} (reachable {{ failover_peer_up }}), action {{ failover_action }}"
+          - "{{ failover_state | default([]) }}"
+
+    # Since when the peer is reachable again, kept by /usr/local/sbin/pve-failover (cron)
+    - name: How long is peer back
+      ansible.builtin.shell: |
+        f=/run/pve-failover-peer-up
+        [ -f "$f" ] && echo $(( $(date +%s) - $(cat "$f") )) || echo 0
+      register: failover_peer_back
+      changed_when: false
+      when: failover_peer_up
+
+    # Copies that exist here as a VM (after a failover): running, or shut down
+    # as long as the original on the peer is not running
+    - name: Copies that belong back
+      ansible.builtin.set_fact:
+        failover_back: >-
+          {{ failover_state | default([]) | selectattr('standby', 'eq', 'running') | list
+             + failover_state | default([]) | selectattr('standby', 'eq', 'stopped') | rejectattr('primary', 'eq', 'running') | list }}
+
+    - name: Fail back automatically
+      ansible.builtin.set_fact:
+        failover_auto_back: >-
+          {{ failover_peer_up and failover_action == 'sync'
+             and failover_peer_back.stdout | default(0) | int >= 60
+             and failover_back | length > 0 }}
+
+    # --- sync -------------------------------------------------------------
+
+    - name: Sync
+      when: failover_action == 'sync' and failover_peer_up
+      block:
+        # pve-zsync pulls from the peer via SSH. authorized_keys lives in /etc/pve there,
+        # chmod does not work in /etc/pve (so no authorized_key module).
+        - name: Allow this host to pull from peer
+          ansible.builtin.shell: |
+            key='{{ failover_keys.results[1].content | b64decode | trim }}'
+            grep -qxF "$key" /etc/pve/priv/authorized_keys && exit 0
+            echo "$key" >> /etc/pve/priv/authorized_keys && echo changed
+          register: failover_authkey
+          changed_when: "'changed' in failover_authkey.stdout"
+          delegate_to: "{{ failover_peer }}"
+
+        - name: Known host for peer
+          ansible.builtin.known_hosts:
+            name: "{{ failover_peer_cfg.address }}"
+            key: "{{ failover_peer_cfg.address }} {{ hostvars[failover_peer].failover_keys.results[0].content | b64decode | trim }}"
+
+        # An SSH login banner breaks pve-zsync ("unexpected path")
+        - name: Hide SSH banner for pve-zsync
+          ansible.builtin.blockinfile:
+            path: /root/.ssh/config
+            create: true
+            marker: "# {mark} utils/pve-failover.yml"
+            block: |
+              Host {{ failover_peer_cfg.address }}
+                  LogLevel ERROR
+
+        # One job per VM, name = short name. Not while the copy runs here
+        # (after a failover). --skip: copying starts with "Sync now".
+        - name: Create sync jobs
+          ansible.builtin.command: >-
+            pve-zsync create --source {{ failover_peer_cfg.address }}:{{ item.vmid }}
+            --dest {{ failover_me.dataset }} --name {{ item.name }} --skip
+          loop: "{{ failover_state | default([]) | selectattr('standby', 'eq', 'absent') | list }}"
+          loop_control:
+            label: "{{ item.vmid }} {{ item.name }}"
+          when: (failover_peer_cfg.address ~ ':' ~ item.vmid) not in failover_jobs.stdout
+
+        # Every line in /etc/cron.d/pve-zsync IS a job ("#" in front = paused). So cron
+        # never syncs by itself, it gets a date that does not exist (31 February):
+        #   "*/15 * * * * root pve-zsync sync ..." -> "0 0 31 2 * root pve-zsync sync ..."
+        - name: No syncs from cron
+          ansible.builtin.replace:
+            path: /etc/cron.d/pve-zsync
+            regexp: '^[^#\s]\S* \S+ \S+ \S+ \S+ (root pve-zsync sync .*)$'
+            replace: '0 0 31 2 * \1'
+          when: failover_state | default([]) | length > 0
+
+        # Copies only the changes since the last run. If one is still running,
+        # pve-zsync says "already scheduled to sync": skip it this time.
+        - name: Sync now
+          ansible.builtin.command: >-
+            pve-zsync sync --source {{ failover_peer_cfg.address }}:{{ item.vmid }}
+            --dest {{ failover_me.dataset }} --name {{ item.name }}
+            --method ssh --source-user root --dest-user root
+          loop: "{{ failover_state | default([]) | selectattr('standby', 'eq', 'absent') | list }}"
+          loop_control:
+            label: "{{ item.vmid }} {{ item.name }}"
+          register: failover_sync
+          failed_when: false
+
+        # Sync failed and no common snapshot left (VM recreated on the peer or
+        # restored from backup): discard the copy here and remove the job.
+        # The next run creates it again and copies everything.
+        # Output: snapshot names of the copy, e.g. "rep_mail_2026-12-08_08:30:53"
+        - name: Snapshots of failed copies here
+          ansible.builtin.shell: |
+            zfs list -H -t snapshot -o name | grep -E '^{{ failover_me.dataset }}/vm-{{ item.item.vmid }}-disk-[0-9]+@rep_{{ item.item.name }}_' | sed 's/.*@//' | sort -u
+          loop: "{{ failover_sync.results | default([]) | selectattr('rc', 'defined') | selectattr('rc', 'ne', 0) | rejectattr('stderr', 'search', 'already scheduled to sync') | list }}"
+          loop_control:
+            label: "{{ item.item.vmid }} {{ item.item.name }}"
+          register: failover_snaps_here
+          changed_when: false
+
+        - name: Snapshots of failed copies on peer
+          ansible.builtin.shell: |
+            zfs list -H -t snapshot -o name | grep -E '/vm-{{ item.item.item.vmid }}-disk-[0-9]+@rep_{{ item.item.item.name }}_' | sed 's/.*@//' | sort -u
+          delegate_to: "{{ failover_peer }}"
+          loop: "{{ failover_snaps_here.results | default([]) }}"
+          loop_control:
+            label: "{{ item.item.item.vmid }} {{ item.item.item.name }}"
+          register: failover_snaps_peer
+          changed_when: false
+
+        - name: Discard copies without common snapshot
+          ansible.builtin.shell: |
+            qm status {{ item.item.item.item.vmid }} >/dev/null 2>&1 && exit 0
+            pve-zsync destroy --source {{ failover_peer_cfg.address }}:{{ item.item.item.item.vmid }} --name {{ item.item.item.item.name }}
+            zfs list -H -o name | grep -E '^{{ failover_me.dataset }}/vm-{{ item.item.item.item.vmid }}-disk-[0-9]+$' | xargs -r -n1 zfs destroy -r
+            rm -f {{ failover_conf_dir }}/{{ item.item.item.item.vmid }}.conf.qemu.rep_{{ item.item.item.item.name }}_*
+            echo changed
+          loop: "{{ failover_snaps_peer.results | default([]) }}"
+          loop_control:
+            label: "{{ item.item.item.item.vmid }} {{ item.item.item.item.name }}"
+          when:
+            - item.item.stdout_lines | length > 0
+            - item.item.stdout_lines | intersect(item.stdout_lines) | length == 0
+          register: failover_discarded
+          changed_when: "'changed' in failover_discarded.stdout"
+
+        # Runs on both: after a failover the copy here is the newer one,
+        # the old one on the peer is stopped.
+        - name: Stop outdated copy on peer
+          ansible.builtin.command: qm stop {{ item.vmid }}
+          delegate_to: "{{ failover_peer }}"
+          loop: "{{ failover_state | default([]) | selectattr('primary', 'eq', 'running') | selectattr('standby', 'eq', 'running') | list }}"
+          loop_control:
+            label: "{{ item.vmid }} {{ item.name }}"
+
+        # Runs nowhere and should run: start it on its own host (replaces onboot)
+        - name: Start on peer
+          ansible.builtin.command: qm start {{ item.vmid }}
+          delegate_to: "{{ failover_peer }}"
+          loop: "{{ failover_state | default([]) | selectattr('primary', 'eq', 'stopped') | selectattr('standby', 'eq', 'absent') | selectattr('want', 'eq', 'on') | list }}"
+          loop_control:
+            label: "{{ item.vmid }} {{ item.name }}"
+
+        # --- Clean up: tag removed ---
+        # Jobs here from the peer whose VM still exists there, but without tag. Example:
+        # job "192.168.1.11:301 mail", 301 on pve1 has no tag anymore.
+        # If the VM is gone from the peer completely (deleted, broken), the copy
+        # stays here: it is the only one left. Only on a full run (no failover_only_vmids).
+        - name: Find jobs without tag
+          ansible.builtin.set_fact:
+            failover_gone: >-
+              {{ failover_gone | default([]) + [{'vmid': item.split()[0].split(':')[1], 'name': item.split()[1]}] }}
+          loop: "{{ failover_jobs.stdout_lines[1:] }}"
+          when:
+            - not failover_only
+            - item.split()[0].split(':')[0] == failover_peer_cfg.address
+            - item.split()[0].split(':')[1] not in hostvars[failover_peer].failover_tagged.stdout_lines | map('split') | map('first') | list
+            - item.split()[0].split(':')[1] in hostvars[failover_peer].failover_all_vms.stdout_lines
+
+        - name: Warn about VMs gone from peer
+          ansible.builtin.debug:
+            msg: "WARNING: VM {{ item.split()[0].split(':')[1] }} ({{ item.split()[1] }}) no longer exists on {{ failover_peer }} - copy here kept, use failover to start it"
+          loop: "{{ failover_jobs.stdout_lines[1:] }}"
+          when:
+            - item.split()[0].split(':')[0] == failover_peer_cfg.address
+            - item.split()[0].split(':')[1] not in hostvars[failover_peer].failover_all_vms.stdout_lines
+
+        - name: Remove sync job
+          ansible.builtin.command: >-
+            pve-zsync destroy --source {{ failover_peer_cfg.address }}:{{ item.vmid }} --name {{ item.name }}
+          loop: "{{ failover_gone | default([]) }}"
+          loop_control:
+            label: "{{ item.vmid }} {{ item.name }}"
+
+        # Delete the copy here (disks + config copies), but only if the VM does not
+        # exist here (so not while it runs here after a failover)
+        - name: Remove copy here
+          ansible.builtin.shell: |
+            qm status {{ item.vmid }} >/dev/null 2>&1 && exit 0
+            zfs list -H -o name | grep -E '^{{ failover_me.dataset }}/vm-{{ item.vmid }}-disk-[0-9]+$' | xargs -r -n1 zfs destroy -r
+            rm -f {{ failover_conf_dir }}/{{ item.vmid }}.conf.qemu.rep_{{ item.name }}_*
+            echo changed
+          loop: "{{ failover_gone | default([]) }}"
+          loop_control:
+            label: "{{ item.vmid }} {{ item.name }}"
+          register: failover_removed
+          changed_when: "'changed' in failover_removed.stdout"
+
+        # On the peer: remove the replication snapshots of the VM and turn onboot back on
+        - name: Clean up VM on peer
+          ansible.builtin.shell: |
+            zfs list -H -t snapshot -o name | grep -E '/vm-{{ item.vmid }}-disk-[0-9]+@rep_{{ item.name }}_' | xargs -r -n1 zfs destroy
+            qm status {{ item.vmid }} >/dev/null 2>&1 && qm set {{ item.vmid }} --onboot 1 >/dev/null
+            echo changed
+          delegate_to: "{{ failover_peer }}"
+          loop: "{{ failover_gone | default([]) }}"
+          loop_control:
+            label: "{{ item.vmid }} {{ item.name }}"
+
+    # --- automatic: every host decides itself ------------------------------
+
+    # Runs every minute from cron, also when Semaphore is gone. The files in /run
+    # keep the start of a state (gone after reboot).
+    - name: Failover check on this host
+      ansible.builtin.copy:
+        dest: /usr/local/sbin/pve-failover
+        mode: "0755"
+        content: |
+          #!/bin/sh
+          # Created by pve-failover.yml (Ansible), do not edit by hand.
+          # Every minute from cron. Like Proxmox HA: this host decides itself.
+          #   {{ failover_peer }} up                    -> nothing to do
+          #   {{ failover_peer }} gone, internet gone   -> cut off: stop own VMs after 1 min
+          #   {{ failover_peer }} gone, internet up     -> it failed: start its copies here after 3 min
+          PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+          peer="{{ failover_peer_cfg.ping | default([]) | join(' ') }}"
+          internet="1.1.1.1 9.9.9.9 8.8.8.8"
+          now=$(date +%s)
+
+          # Reachable if one address answers one of 3 pings
+          reachable() {
+              for address in "$@"; do
+                  ping -c 3 -W 2 "$address" >/dev/null 2>&1 && return 0
+              done
+              return 1
+          }
+
+          # Seconds since a state started (file = start)
+          seconds_since() {
+              [ -f "$1" ] || echo "$now" > "$1"
+              echo $(( now - $(cat "$1") ))
+          }
+
+          if reachable $peer; then
+              rm -f /run/pve-failover-isolated /run/pve-failover-peer-down
+              [ -f /run/pve-failover-peer-up ] || echo "$now" > /run/pve-failover-peer-up
+              exit 0
+          fi
+          rm -f /run/pve-failover-peer-up
+
+          # Cut off: stop own tagged VMs, the other host starts them
+          if ! reachable $internet; then
+              rm -f /run/pve-failover-peer-down
+              [ "$(seconds_since /run/pve-failover-isolated)" -ge 60 ] || exit 0
+              for conf in /etc/pve/qemu-server/*.conf; do
+                  sed '/^\[/q' "$conf" | grep -qE '^tags:(.*;)? *failover-replicate *(;|$)' || continue
+                  vmid=$(basename "$conf" .conf)
+                  qm status "$vmid" | grep -q running || continue
+                  logger -t pve-failover "cut off from {{ failover_peer }} and internet: stopping VM $vmid"
+                  echo "$vmid" >> /var/lib/pve-failover/fenced
+                  qm stop "$vmid"
+              done
+              exit 0
+          fi
+          rm -f /run/pve-failover-isolated
+
+          # Other host failed: start the copies of its VMs here.
+          # Sync jobs from it: "... --source {{ failover_peer_cfg.address | default('') }}:301 --dest ... --name mail ..." -> "301 mail"
+          [ "$(seconds_since /run/pve-failover-peer-down)" -ge 180 ] || exit 0
+          grep -E '^[^#].* --source {{ failover_peer_cfg.address | default('') }}:[0-9]+ ' /etc/cron.d/pve-zsync |
+              sed -E 's/.* --source [^:]+:([0-9]+) .* --name ([^ ]+) .*/\1 \2/' |
+              while read -r vmid name; do
+                  grep -qx "$vmid" /var/lib/pve-failover/{{ failover_peer }}.on || continue
+                  qm status "$vmid" >/dev/null 2>&1 && continue
+                  conf=$(ls -t {{ failover_conf_dir }}/$vmid.conf.qemu.rep_${name}_* 2>/dev/null | head -1)
+                  [ -n "$conf" ] || continue
+                  logger -t pve-failover "{{ failover_peer }} down: starting copy of VM $vmid ($name)"
+                  pve-zsync disable --source {{ failover_peer_cfg.address | default('') }}:$vmid --name "$name"
+                  # Config like the manual failover (see "Write VM config here")
+                  sed -E \
+                      -e '/^\[/,$d' \
+                      -e '/^(hookscript|parent):/d' \
+                      -e 's/^((ide|sata|scsi)[0-9]+): .*media=cdrom.*/\1: none,media=cdrom/' \
+                      -e 's/^((scsi|virtio|sata|ide|efidisk|tpmstate|unused)[0-9]+): [^:,]+:/\1: {{ failover_me.storage }}:/' \
+                      "$conf" > /etc/pve/qemu-server/$vmid.conf
+                  qm start "$vmid"
+              done
+      when: failover_action == 'sync' and failover_peer_cfg.address is defined
+
+    - name: Failover check every minute
+      ansible.builtin.cron:
+        name: pve-failover (utils/pve-failover.yml)
+        job: /usr/local/sbin/pve-failover
+      when: failover_action == 'sync' and failover_peer_cfg.address is defined
+
+    # --- failover: start copies here -------------------------------------
+
+    - name: Failover
+      when: failover_action == 'failover'
+      block:
+        # Which VMs:
+        #   peer down -> all that should run (or those in failover_only_vmids)
+        #   peer up   -> only those in failover_only_vmids (planned move,
+        #   e.g. a test). Without IDs nothing happens.
+        - name: Pick VMs to fail over
+          ansible.builtin.set_fact:
+            failover_pick: >-
+              {{ failover_state | default([]) | rejectattr('standby', 'eq', 'running') | list
+                 if failover_only else
+                 failover_state | default([]) | rejectattr('standby', 'eq', 'running') | selectattr('want', 'eq', 'on') | list
+                 if not failover_peer_up else [] }}
+
+        - name: Show what fails over
+          ansible.builtin.debug:
+            msg: "fail over to {{ inventory_hostname }}: {{ failover_pick | map(attribute='vmid') | list }}"
+
+        # Planned move: shut the VM down cleanly (max. 5 min, then hard) and do
+        # a last sync while it is off. The copy is then exactly the last state
+        # (matters for databases and domain controllers).
+        - name: Shut down on peer
+          ansible.builtin.command: qm shutdown {{ item.vmid }} --timeout 300 --forceStop 1
+          delegate_to: "{{ failover_peer }}"
+          loop: "{{ failover_pick | selectattr('primary', 'eq', 'running') | list }}"
+          loop_control:
+            label: "{{ item.vmid }} {{ item.name }}"
+
+        - name: Last sync
+          ansible.builtin.command: >-
+            pve-zsync sync --source {{ failover_peer_cfg.address }}:{{ item.vmid }}
+            --dest {{ failover_me.dataset }} --name {{ item.name }}
+            --method ssh --source-user root --dest-user root
+          loop: "{{ failover_pick if failover_peer_up else [] }}"
+          loop_control:
+            label: "{{ item.vmid }} {{ item.name }}"
+
+        # Pause the job, otherwise the next sync overwrites the newer data
+        - name: Disable sync jobs
+          ansible.builtin.command: >-
+            pve-zsync disable --source {{ failover_peer_cfg.address }}:{{ item.vmid }} --name {{ item.name }}
+          loop: "{{ failover_pick }}"
+          loop_control:
+            label: "{{ item.vmid }} {{ item.name }}"
+
+        # Newest config copy from pve-zsync, adjusted for this host:
+        #   everything from the first line with "[" (snapshots) removed, hookscript/parent
+        #   removed, CD-ROM -> none, disks on the storage here:
+        #   "scsi0: fast-zfs:vm-301-disk-0,..." -> "scsi0: local-zfs:vm-301-disk-0,..."
+        # Written with ">" instead of the copy module: /etc/pve allows no temp files.
+        - name: Write VM config here
+          ansible.builtin.shell: |
+            conf=$(ls -t {{ failover_conf_dir }}/{{ item.vmid }}.conf.qemu.rep_{{ item.name }}_* | head -1)
+            sed -E \
+              -e '/^\[/,$d' \
+              -e '/^(hookscript|parent):/d' \
+              -e 's/^((ide|sata|scsi)[0-9]+): .*media=cdrom.*/\1: none,media=cdrom/' \
+              -e 's/^((scsi|virtio|sata|ide|efidisk|tpmstate|unused)[0-9]+): [^:,]+:/\1: {{ failover_me.storage }}:/' \
+              "$conf" > /etc/pve/qemu-server/{{ item.vmid }}.conf
+          loop: "{{ failover_pick }}"
+          loop_control:
+            label: "{{ item.vmid }} {{ item.name }}"
+
+        - name: Start here
+          ansible.builtin.command: qm start {{ item.vmid }}
+          loop: "{{ failover_pick }}"
+          loop_control:
+            label: "{{ item.vmid }} {{ item.name }}"
+
+    # --- failback: copies that exist here as a VM go back ------------------
+
+    - name: Failback
+      when:
+        - failover_action == 'failback' or failover_auto_back | default(false)
+        - failover_peer_up
+        - failover_back | length > 0
+      block:
+        # Storage of the VM on its own host, from the config copy (first disk),
+        # e.g. "scsi0: tank:vm-100-disk-0,..." -> "tank"
+        - name: Read home storage
+          ansible.builtin.shell: |
+            conf=$(ls -t {{ failover_conf_dir }}/{{ item.vmid }}.conf.qemu.rep_{{ item.name }}_* | head -1)
+            sed -n -E 's/^(scsi|virtio|sata)[0-9]+: ([^:,]+):.*/\2/p' "$conf" | head -1
+          loop: "{{ failover_back }}"
+          loop_control:
+            label: "{{ item.vmid }} {{ item.name }}"
+          register: failover_home
+          changed_when: false
+
+        # Delete the old copy on the peer (state of the outage), otherwise the
+        # VM ID is taken there
+        - name: Remove outdated VM on peer
+          ansible.builtin.command: qm destroy {{ item.vmid }} --destroy-unreferenced-disks 1 --purge 1
+          delegate_to: "{{ failover_peer }}"
+          loop: "{{ failover_back | rejectattr('primary', 'eq', 'absent') | list }}"
+          loop_control:
+            label: "{{ item.vmid }} {{ item.name }}"
+
+        # remote-migrate needs an API token with Sys.Incoming (= root).
+        # Expires after 1 h and is deleted right below.
+        - name: Create temporary API token on peer
+          ansible.builtin.command: >-
+            pveum user token add root@pam failback-{{ now().timestamp() | int }}
+            --privsep 0 --expire {{ (now().timestamp() | int) + 3600 }}
+            --comment "temporary, utils/pve-failover.yml" --output-format json
+          delegate_to: "{{ failover_peer }}"
+          register: failover_token
+          no_log: true
+
+        - name: Read certificate fingerprint of peer
+          ansible.builtin.shell: |
+            cert=/etc/pve/local/pveproxy-ssl.pem
+            [ -f "$cert" ] || cert=/etc/pve/local/pve-ssl.pem
+            openssl x509 -in "$cert" -noout -fingerprint -sha256 | cut -d= -f2
+          delegate_to: "{{ failover_peer }}"
+          register: failover_fingerprint
+          changed_when: false
+
+        # Back to the old storage (running: live), then the VM here is deleted
+        - name: Move VM live back to peer
+          ansible.builtin.command:
+            argv: >-
+              {{ ['qm', 'remote-migrate', item.item.vmid, item.item.vmid,
+                  'apitoken=PVEAPIToken=' ~ (failover_token.stdout | from_json)['full-tokenid'] ~ '=' ~ (failover_token.stdout | from_json).value
+                  ~ ',host=' ~ failover_peer_cfg.address ~ ',fingerprint=' ~ failover_fingerprint.stdout,
+                  '--target-bridge', '1', '--target-storage', item.stdout, '--delete', '1']
+                 + (['--online', '1'] if item.item.standby == 'running' else []) }}
+          loop: "{{ failover_home.results }}"
+          loop_control:
+            label: "{{ item.item.vmid }} -> {{ item.stdout }}"
+
+        # Remove the old job, the next "sync" creates it again (full sync)
+        - name: Remove old sync job
+          ansible.builtin.command: >-
+            pve-zsync destroy --source {{ failover_peer_cfg.address }}:{{ item.vmid }} --name {{ item.name }}
+          loop: "{{ failover_back }}"
+          loop_control:
+            label: "{{ item.vmid }} {{ item.name }}"
+
+      always:
+        - name: Delete temporary API token on peer
+          ansible.builtin.command: >-
+            pveum user token delete root@pam {{ (failover_token.stdout | from_json)['full-tokenid'] | split('!') | last }}
+          delegate_to: "{{ failover_peer }}"
+          when: failover_token.stdout | default('') | length > 0
+
+    # Other sync errors (network, space) are reported as errors, at the end: like
+    # Proxmox, a failed replication does not stop HA
+    - name: Report failed syncs
+      ansible.builtin.fail:
+        msg: "sync of {{ item.item.vmid }} ({{ item.item.name }}) failed: {{ item.stderr | default('') | trim }}"
+      loop: "{{ failover_sync.results | default([]) | selectattr('rc', 'defined') | selectattr('rc', 'ne', 0) | rejectattr('stderr', 'search', 'already scheduled to sync') | list }}"
+      loop_control:
+        label: "{{ item.item.vmid }} {{ item.item.name }}"
+      when: item.item.vmid not in (failover_discarded.results | default([]) | selectattr('changed') | map(attribute='item.item.item.item.vmid') | list)
