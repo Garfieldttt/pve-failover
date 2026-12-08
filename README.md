@@ -59,7 +59,7 @@ I read the docs and the pvesr source on the host and tried to behave the same:
 - VM disks on ZFS. VMs with disks on something else (e.g. `local` qcow2) are skipped with a warning. Move the disk to ZFS first (Disk Action > Move Storage).
 - Same bridge names on both hosts, and the VM networks must work on both sides. Otherwise the VM starts on the other host but nobody can reach it. In my case a Hetzner vSwitch plus OPNsense CARP.
 - VM IDs unique over both hosts
-- Root SSH and ping between the hosts, ping to 1.1.1.1 / 9.9.9.9 / 8.8.8.8. If the Proxmox firewall is on, allow SSH and ICMP between the hosts.
+- Root SSH and ping between the hosts, ping to 1.1.1.1 / 9.9.9.9 / 8.8.8.8 or their IPv6 addresses. If the Proxmox firewall is on, allow SSH and ICMP between the hosts.
 - Some box with Ansible that reaches both hosts as root via SSH key. Tested with ansible-core 2.19, only builtin modules.
 
 ## Setup
