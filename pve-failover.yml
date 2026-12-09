@@ -30,7 +30,10 @@
 #
 # The hosts decide themselves (cron every minute, /usr/local/sbin/pve-failover,
 # content below), the Ansible box is not needed for a failover. onboot is off
-# for these VMs, they are started by the playbook or the cron job.
+# for these VMs (Start at boot: No, like HA): the cron job starts them about a
+# minute after boot, unless the other host runs the copy (no split brain).
+# Do not tag the VM this playbook runs on (e.g. Semaphore): failback and the
+# planned move would stop or migrate it in the middle of its own run.
 
 # 1. Both hosts: find tagged VMs, onboot off, read keys
 - name: Collect
@@ -606,6 +609,20 @@
           if reachable $peer; then
               rm -f /run/pve-failover-isolated /run/pve-failover-peer-down
               [ -f /run/pve-failover-peer-up ] || echo "$now" > /run/pve-failover-peer-up
+              # Start own VMs that should run (replaces onboot, e.g. after a reboot), like
+              # Proxmox HA on the node itself: no Ansible box needed. Not when the other host
+              # has the VM (copy after a failover): the failback brings it back.
+              for conf in /etc/pve/qemu-server/*.conf; do
+                  sed '/^\[/q' "$conf" | grep -qE '^tags:(.*;)? *failover-replicate *(;|$)' || continue
+                  vmid=$(basename "$conf" .conf)
+                  status=$(qm status "$vmid" | awk '{print $2}')
+                  [ "$status" = stopped ] && [ "$(want "$vmid" "$status")" = on ] || continue
+                  there=$(ssh -o BatchMode=yes -o ConnectTimeout=5 -o LogLevel=ERROR root@{{ failover_peer_cfg.address | default('') }} \
+                      "test -e /etc/pve/qemu-server/$vmid.conf && echo yes || echo no")
+                  [ "$there" = no ] || continue
+                  logger -t pve-failover "starting VM $vmid (should run, {{ failover_peer }} has no copy running)"
+                  qm start "$vmid" && sed -i "/^$vmid\$/d" /var/lib/pve-failover/fenced 2>/dev/null
+              done
               exit 0
           fi
           rm -f /run/pve-failover-peer-up

@@ -150,7 +150,8 @@ Only one VM: just remove the tag, the next run cleans it up.
 - After a failback the VM is replicated again in full, Proxmox only sends the changes.
 - If the two hosts can't reach each other but both still have internet, both think the other one died and the VMs run twice. So give them more than one way to each other (LAN or vSwitch plus public address or VPN), the check pings all addresses of the other host.
 - Proxmox resets a hung host with the hardware watchdog. This doesn't. A host that hangs for more than 3 min and then comes back can run a VM twice until the next run stops one.
-- onboot is turned off for tagged VMs, the playbook starts them. Removing the tag turns it back on.
+- onboot is turned off for tagged VMs (Start at boot: No, like HA). The failover check on the host starts them about a minute after boot, unless the other host runs the copy. Removing the tag turns onboot back on.
+- Don't tag the VM your Ansible box runs in (Semaphore, AWX, ...). Failback and the planned move would stop or migrate it in the middle of its own run.
 - Domain controllers work, but think about it: a copy that is up to 5 min old is a USN rollback risk if something changed in AD in that time.
 - Only tested with my two hosts so far.
 
